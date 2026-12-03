@@ -1,7 +1,8 @@
 //! wifi-ctrl backend implementation
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::process::Command;
-use tokio::sync::broadcast;
+use tokio::sync::{Mutex, broadcast};
 use tracing::{Instrument, debug, info_span, instrument, warn};
 use wifi_ctrl::sta::{Broadcast, BroadcastReceiver, RequestClient, WifiSetup};
 
@@ -22,6 +23,12 @@ pub struct WifiCtrlBackend {
     interface: String,
     client: RequestClient,
     broadcast_receiver: BroadcastReceiver,
+    /// Number of the newest connect attempt. A running attempt that sees a
+    /// newer number stops and rolls back.
+    latest_attempt: AtomicU64,
+    /// Held while an attempt changes the networks in memory, so that the
+    /// next attempt starts only after the previous one has finished.
+    attempt_lock: Mutex<()>,
 }
 
 /// In-memory changes of one connect attempt, kept until it succeeds or fails.
@@ -109,6 +116,8 @@ impl WifiCtrlBackend {
                 interface,
                 client,
                 broadcast_receiver,
+                latest_attempt: AtomicU64::new(0),
+                attempt_lock: Mutex::new(()),
             },
             handle,
         ))
@@ -315,10 +324,49 @@ impl WifiCtrlBackend {
         Ok(())
     }
 
-    async fn wait_for_connected(&self, receiver: &mut BroadcastReceiver) -> WifiResult<()> {
+    /// Id of the network in `STATUS` output, if the connection is complete.
+    ///
+    /// `STATUS` shows `id=` from association on, before the handshake has
+    /// checked the PSK.
+    fn completed_network_id(status: &str) -> Option<usize> {
+        let mut id = None;
+        let mut completed = false;
+        for line in status.lines() {
+            match line.split_once('=') {
+                Some(("id", value)) => id = value.parse().ok(),
+                Some(("wpa_state", value)) => completed = value == "COMPLETED",
+                _ => {}
+            }
+        }
+        id.filter(|_| completed)
+    }
+
+    // wifi-ctrl's get_status fails to parse a STATUS whose SSID has \xNN
+    // escapes, so STATUS is read here.
+    async fn is_connected_to(&self, network_id: usize) -> bool {
+        match self.client.send_custom("STATUS".to_string()).await {
+            Ok(status) => Self::completed_network_id(&status) == Some(network_id),
+            Err(e) => {
+                warn!("STATUS failed: {e}");
+                false
+            }
+        }
+    }
+
+    async fn wait_for_connected(
+        &self,
+        receiver: &mut BroadcastReceiver,
+        network_id: usize,
+        attempt_number: u64,
+    ) -> WifiResult<()> {
         let start = std::time::Instant::now();
 
         loop {
+            if self.latest_attempt.load(Ordering::SeqCst) != attempt_number {
+                return Err(WifiError::ConnectionFailed(
+                    "Replaced by a newer connect attempt".to_string(),
+                ));
+            }
             if start.elapsed() > CONNECTION_TIMEOUT {
                 return Err(WifiError::ConnectionFailed(
                     "Connection timeout".to_string(),
@@ -329,7 +377,16 @@ impl WifiCtrlBackend {
                 Ok(Ok(event)) => {
                     debug!("Received broadcast event: {:?}", event);
                     match event {
-                        Broadcast::Connected => return Ok(()),
+                        // The event carries no network id and can belong to
+                        // the network that was connected before the select.
+                        Broadcast::Connected => {
+                            if self.is_connected_to(network_id).await
+                                && self.latest_attempt.load(Ordering::SeqCst) == attempt_number
+                            {
+                                return Ok(());
+                            }
+                            debug!("Connected event for another network, waiting");
+                        }
                         Broadcast::WrongPsk => {
                             return Err(WifiError::ConnectionFailed("Wrong Password".to_string()));
                         }
@@ -400,19 +457,31 @@ impl WifiBackend for WifiCtrlBackend {
     }
 
     #[instrument(skip_all, fields(interface = %self.interface, ssid))]
-    async fn connect(&self, ssid: &str, psk: &[u8; 32]) -> WifiResult<()> {
-        self.start_attempt(ssid, psk).await.map(|_| ())
-    }
+    async fn connect_and_wait(
+        &self,
+        ssid: &str,
+        psk: &[u8; 32],
+        attempt_number: u64,
+    ) -> WifiResult<ConnectionStatus> {
+        self.latest_attempt
+            .fetch_max(attempt_number, Ordering::SeqCst);
+        let guard = self.attempt_lock.lock().await;
+        if self.latest_attempt.load(Ordering::SeqCst) != attempt_number {
+            return Err(WifiError::ConnectionFailed(
+                "Replaced by a newer connect attempt".to_string(),
+            ));
+        }
 
-    #[instrument(skip_all, fields(interface = %self.interface, ssid))]
-    async fn connect_and_wait(&self, ssid: &str, psk: &[u8; 32]) -> WifiResult<ConnectionStatus> {
         // Start listening to events BEFORE connecting to avoid race condition
         let mut receiver = self.broadcast_receiver.resubscribe();
 
         let attempt = self.start_attempt(ssid, psk).await?;
 
         debug!("Waiting for connection event...");
-        if let Err(e) = self.wait_for_connected(&mut receiver).await {
+        if let Err(e) = self
+            .wait_for_connected(&mut receiver, attempt.new_id, attempt_number)
+            .await
+        {
             debug!("Connect failed, restoring previous networks");
             self.send_all_best_effort(&attempt.rollback_commands())
                 .await;
@@ -421,6 +490,7 @@ impl WifiBackend for WifiCtrlBackend {
 
         debug!("Connected! Replacing old entries, saving configuration and waiting for IP...");
         self.send_all_best_effort(&attempt.commit_commands()).await;
+        drop(guard);
 
         for _ in 0..IP_POLL_RETRIES {
             if let Some(ip) = self.get_ip_address().await {
@@ -803,5 +873,23 @@ mod tests {
             ["REMOVE_NETWORK 4", "ENABLE_NETWORK 0", "ENABLE_NETWORK 1"]
         );
         assert!(!commands.iter().any(|c| c == "SAVE_CONFIG"));
+    }
+
+    #[test]
+    fn test_completed_network_id() {
+        let status = "bssid=aa:bb:cc:dd:ee:ff\nssid=Caf\\xc3\\xa9\nid=4\nmode=station\nwpa_state=COMPLETED\nip_address=192.168.1.5";
+        assert_eq!(WifiCtrlBackend::completed_network_id(status), Some(4));
+    }
+
+    #[test]
+    fn test_completed_network_id_during_handshake() {
+        let status = "bssid=aa:bb:cc:dd:ee:ff\nssid=Home\nid=4\nwpa_state=4WAY_HANDSHAKE";
+        assert_eq!(WifiCtrlBackend::completed_network_id(status), None);
+    }
+
+    #[test]
+    fn test_completed_network_id_disconnected() {
+        let status = "wpa_state=DISCONNECTED\naddress=aa:bb:cc:dd:ee:ff";
+        assert_eq!(WifiCtrlBackend::completed_network_id(status), None);
     }
 }

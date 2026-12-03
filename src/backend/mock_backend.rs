@@ -76,6 +76,20 @@ impl MockWifiBackend {
         self.inner.lock().await.connect_delay = Some(delay);
     }
 
+    /// Simulate the start of a connection without waiting for it
+    #[cfg(test)]
+    pub async fn connect(&self, ssid: &str, _psk: &[u8; 32]) -> WifiResult<()> {
+        let mut state = self.inner.lock().await;
+        if state.should_fail_connect {
+            Err(WifiError::ConnectionFailed("Mock connect failure".into()))
+        } else {
+            state.connected_ssid = Some(ssid.to_string());
+            state.connection_state = ConnectionState::Connecting;
+            state.ip_address = None;
+            Ok(())
+        }
+    }
+
     /// Configure mock saved networks list
     pub async fn set_saved_networks(&self, networks: Vec<SavedNetwork>) {
         self.inner.lock().await.saved_networks = networks;
@@ -124,20 +138,13 @@ impl WifiBackend for MockWifiBackend {
         }
     }
 
-    async fn connect(&self, ssid: &str, _psk: &[u8; 32]) -> WifiResult<()> {
-        let mut state = self.inner.lock().await;
-        if state.should_fail_connect {
-            Err(WifiError::ConnectionFailed("Mock connect failure".into()))
-        } else {
-            state.connected_ssid = Some(ssid.to_string());
-            state.connection_state = ConnectionState::Connecting;
-            state.ip_address = None;
-            Ok(())
-        }
-    }
-
     /// Like the real backend, replaces saved entries for `ssid` only on success.
-    async fn connect_and_wait(&self, ssid: &str, _psk: &[u8; 32]) -> WifiResult<ConnectionStatus> {
+    async fn connect_and_wait(
+        &self,
+        ssid: &str,
+        _psk: &[u8; 32],
+        _attempt: u64,
+    ) -> WifiResult<ConnectionStatus> {
         let (should_fail, delay) = {
             let state = self.inner.lock().await;
             (state.should_fail_connect, state.connect_delay)

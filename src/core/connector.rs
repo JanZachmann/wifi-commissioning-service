@@ -1,10 +1,7 @@
 //! WiFi connection service with state machine
 
 use std::sync::Arc;
-use tokio::{
-    sync::{Mutex, RwLock},
-    task::JoinHandle,
-};
+use tokio::sync::RwLock;
 use tracing::{Instrument, Span, info_span, instrument};
 
 use crate::{
@@ -22,6 +19,8 @@ struct ConnectionStateMachine {
     ssid: Option<String>,
     ip_address: Option<String>,
     error: Option<String>,
+    /// Number of the newest connect attempt; results of older ones are ignored.
+    attempt: u64,
 }
 
 impl ConnectionStateMachine {
@@ -31,15 +30,22 @@ impl ConnectionStateMachine {
             ssid: None,
             ip_address: None,
             error: None,
+            attempt: 0,
         }
     }
 
-    /// Start connection attempt (resets any prior state)
-    fn start_connect(&mut self, ssid: String) {
+    /// Start connection attempt (resets any prior state) and return its number
+    fn start_connect(&mut self, ssid: String) -> u64 {
         self.state = ConnectionState::Connecting;
         self.ssid = Some(ssid);
         self.ip_address = None;
         self.error = None;
+        self.attempt += 1;
+        self.attempt
+    }
+
+    fn is_current(&self, attempt: u64) -> bool {
+        self.attempt == attempt
     }
 
     /// Mark connection as successful
@@ -81,7 +87,6 @@ impl ConnectionStateMachine {
 pub struct ConnectionService<B: WifiBackend> {
     backend: Arc<B>,
     state_machine: Arc<RwLock<ConnectionStateMachine>>,
-    attempt: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl<B: WifiBackend> ConnectionService<B> {
@@ -90,21 +95,12 @@ impl<B: WifiBackend> ConnectionService<B> {
         Self {
             backend,
             state_machine: Arc::new(RwLock::new(ConnectionStateMachine::new())),
-            attempt: Mutex::new(None),
         }
     }
 
     /// Connect to a WiFi network
     #[instrument(skip_all, fields(ssid))]
     pub async fn connect(&self, ssid: &str, psk: &[u8; 32]) -> ServiceResult<()> {
-        let mut attempt = self.attempt.lock().await;
-
-        // A previous attempt still waiting would undo its changes on failure
-        // and so interfere with this one, or overwrite its state.
-        if let Some(previous) = attempt.take() {
-            previous.abort();
-        }
-
         // Tear down any active connection before starting a new one
         {
             let state = self.state_machine.read().await.state();
@@ -113,7 +109,8 @@ impl<B: WifiBackend> ConnectionService<B> {
             }
         }
 
-        self.state_machine
+        let attempt = self
+            .state_machine
             .write()
             .await
             .start_connect(ssid.to_string());
@@ -126,20 +123,25 @@ impl<B: WifiBackend> ConnectionService<B> {
 
         let span = info_span!(parent: Span::none(), "connect_task", ssid = %ssid_owned);
         span.follows_from(Span::current());
-        *attempt = Some(tokio::spawn(
+        tokio::spawn(
             async move {
-                match backend.connect_and_wait(&ssid_owned, &psk_owned).await {
+                let result = backend
+                    .connect_and_wait(&ssid_owned, &psk_owned, attempt)
+                    .await;
+                let mut state_machine = state_machine.write().await;
+                if !state_machine.is_current(attempt) {
+                    return;
+                }
+                match result {
                     Ok(status) => {
                         let ip = status.ip_address.unwrap_or_else(|| "0.0.0.0".to_string());
-                        state_machine.write().await.complete_connect(ip);
+                        state_machine.complete_connect(ip);
                     }
-                    Err(e) => {
-                        state_machine.write().await.fail_connect(e.to_string());
-                    }
+                    Err(e) => state_machine.fail_connect(e.to_string()),
                 }
             }
             .instrument(span),
-        ));
+        );
 
         Ok(())
     }
@@ -312,7 +314,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_new_connect_aborts_previous_attempt() {
+    async fn test_older_attempt_does_not_overwrite_state() {
         let backend = Arc::new(MockWifiBackend::new());
         backend.set_connect_failure(true).await;
         backend

@@ -18,7 +18,9 @@ management over BLE GATT (for mobile apps) and a REST API on a Unix socket
   `CTRL-EVENT-CONNECTED` event are the old entries removed and the config
   saved. A failed connect removes the new entry and enables the networks
   again that `SELECT_NETWORK` disabled; nothing is saved. Only "forget"
-  (`remove_network`) saves a removal at once.
+  (`remove_network`) saves a removal at once. Connect attempts run one at a
+  time: a new connect stops the running one, which rolls back first. Never
+  abort the task of an attempt, as that skips the rollback.
 - BLE scan results and saved-network lists are read in 100-byte chunks
   (`SCAN_RESULT_CHUNK_SIZE` in `src/transport/ble/uuids.rs`). A change to
   their serialization must keep that limit.

@@ -24,6 +24,55 @@ pub struct WifiCtrlBackend {
     broadcast_receiver: BroadcastReceiver,
 }
 
+/// In-memory changes of one connect attempt, kept until it succeeds or fails.
+///
+/// Nothing is saved to disk during the attempt, so the config file keeps the
+/// old entries for the SSID until the new credentials have connected.
+#[derive(Debug, PartialEq)]
+struct ConnectAttempt {
+    new_id: usize,
+    /// Entries for the same SSID, replaced when the attempt succeeds.
+    old_ids: Vec<u32>,
+    /// Networks enabled before `SELECT_NETWORK` disabled all others.
+    enabled_ids: Vec<u32>,
+}
+
+impl ConnectAttempt {
+    fn new(saved: &[(u32, SavedNetwork)], ssid: &str, new_id: usize) -> Self {
+        Self {
+            new_id,
+            old_ids: saved
+                .iter()
+                .filter(|(_, n)| n.ssid == ssid)
+                .map(|(id, _)| *id)
+                .collect(),
+            enabled_ids: saved
+                .iter()
+                .filter(|(_, n)| !n.flags.contains("[DISABLED]"))
+                .map(|(id, _)| *id)
+                .collect(),
+        }
+    }
+
+    fn commit_commands(&self) -> Vec<String> {
+        self.old_ids
+            .iter()
+            .map(|id| format!("REMOVE_NETWORK {id}"))
+            .chain(std::iter::once("SAVE_CONFIG".to_string()))
+            .collect()
+    }
+
+    fn rollback_commands(&self) -> Vec<String> {
+        std::iter::once(format!("REMOVE_NETWORK {}", self.new_id))
+            .chain(
+                self.enabled_ids
+                    .iter()
+                    .map(|id| format!("ENABLE_NETWORK {id}")),
+            )
+            .collect()
+    }
+}
+
 impl WifiCtrlBackend {
     /// Creates a new backend and spawns the wpa_supplicant station runtime.
     ///
@@ -185,6 +234,133 @@ impl WifiCtrlBackend {
         networks
     }
 
+    async fn list_saved(&self) -> WifiResult<Vec<(u32, SavedNetwork)>> {
+        let output = self
+            .client
+            .send_custom("LIST_NETWORKS".to_string())
+            .await
+            .map_err(|e| WifiError::WpaSupplicantError(format!("LIST_NETWORKS failed: {}", e)))?;
+        Ok(Self::parse_list_networks(&output))
+    }
+
+    /// Sends a command that wpa_supplicant answers with `OK` or `FAIL`.
+    async fn send_expect_ok(&self, cmd: String) -> WifiResult<()> {
+        let reply = self
+            .client
+            .send_custom(cmd.clone())
+            .await
+            .map_err(|e| WifiError::WpaSupplicantError(format!("{cmd} failed: {e}")))?;
+        if reply != "OK" {
+            return Err(WifiError::WpaSupplicantError(format!(
+                "{cmd} failed: {reply}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Sends each command in order; a failure is logged and the next command runs.
+    async fn send_all_best_effort(&self, commands: &[String]) {
+        for cmd in commands {
+            if let Err(e) = self.send_expect_ok(cmd.clone()).await {
+                warn!("{e}");
+            }
+        }
+    }
+
+    /// Adds and selects a new entry for `ssid`, without saving.
+    async fn start_attempt(&self, ssid: &str, psk: &[u8; 32]) -> WifiResult<ConnectAttempt> {
+        let saved = self.list_saved().await?;
+
+        let network_id =
+            self.client.add_network().await.map_err(|e| {
+                WifiError::WpaSupplicantError(format!("Failed to add network: {}", e))
+            })?;
+        let attempt = ConnectAttempt::new(&saved, ssid, network_id);
+
+        if let Err(e) = self.configure_and_select(network_id, ssid, psk).await {
+            self.send_all_best_effort(&attempt.rollback_commands())
+                .await;
+            return Err(e);
+        }
+
+        debug!("Connection initiated");
+        Ok(attempt)
+    }
+
+    async fn configure_and_select(
+        &self,
+        network_id: usize,
+        ssid: &str,
+        psk: &[u8; 32],
+    ) -> WifiResult<()> {
+        // Set SSID (wifi-ctrl handles quoting internally via conf_escape)
+        self.client
+            .set_network_ssid(network_id, ssid.to_string())
+            .await
+            .map_err(|e| WifiError::WpaSupplicantError(format!("Failed to set SSID: {}", e)))?;
+
+        // Set raw PSK (unquoted hex — wifi-ctrl's set_network_psk quotes the
+        // value, making wpa_supplicant treat it as a passphrase and re-derive)
+        let psk_hex = hex::encode(psk);
+        self.client
+            .send_custom(format!("SET_NETWORK {network_id} psk {psk_hex}"))
+            .await
+            .map_err(|e| WifiError::WpaSupplicantError(format!("Failed to set PSK: {}", e)))?;
+
+        // Select network (enables it and disables all others)
+        self.client.select_network(network_id).await.map_err(|e| {
+            WifiError::WpaSupplicantError(format!("Failed to select network: {}", e))
+        })?;
+
+        Ok(())
+    }
+
+    async fn wait_for_connected(&self, receiver: &mut BroadcastReceiver) -> WifiResult<()> {
+        let start = std::time::Instant::now();
+
+        loop {
+            if start.elapsed() > CONNECTION_TIMEOUT {
+                return Err(WifiError::ConnectionFailed(
+                    "Connection timeout".to_string(),
+                ));
+            }
+
+            match tokio::time::timeout(BROADCAST_RECV_TIMEOUT, receiver.recv()).await {
+                Ok(Ok(event)) => {
+                    debug!("Received broadcast event: {:?}", event);
+                    match event {
+                        Broadcast::Connected => return Ok(()),
+                        Broadcast::WrongPsk => {
+                            return Err(WifiError::ConnectionFailed("Wrong Password".to_string()));
+                        }
+                        Broadcast::NetworkNotFound => {
+                            return Err(WifiError::ConnectionFailed(
+                                "Network not found".to_string(),
+                            ));
+                        }
+                        Broadcast::Disconnected => {
+                            // If we get disconnected while trying to connect, it might be a failure
+                            // But it also might be the initial disconnect before connect.
+                            // We continue waiting unless it's a persistent failure pattern (hard to detect here)
+                        }
+                        _ => {} // Ignore other events
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+                    warn!("Broadcast receiver lagged");
+                }
+                Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    return Err(WifiError::WpaSupplicantError(
+                        "Broadcast channel closed".to_string(),
+                    ));
+                }
+                Err(_) => {
+                    // Timeout on recv, just loop check timeout
+                }
+            }
+        }
+    }
+
     /// Get IP address using ip command
     async fn get_ip_address(&self) -> Option<String> {
         let output = Command::new("ip")
@@ -225,37 +401,7 @@ impl WifiBackend for WifiCtrlBackend {
 
     #[instrument(skip_all, fields(interface = %self.interface, ssid))]
     async fn connect(&self, ssid: &str, psk: &[u8; 32]) -> WifiResult<()> {
-        // Remove any pre-existing entries for this SSID to prevent duplicates
-        // accumulating from retries or previous failed attempts.
-        self.remove_network(ssid).await?;
-
-        // Add network
-        let network_id =
-            self.client.add_network().await.map_err(|e| {
-                WifiError::WpaSupplicantError(format!("Failed to add network: {}", e))
-            })?;
-
-        // Set SSID (wifi-ctrl handles quoting internally via conf_escape)
-        self.client
-            .set_network_ssid(network_id, ssid.to_string())
-            .await
-            .map_err(|e| WifiError::WpaSupplicantError(format!("Failed to set SSID: {}", e)))?;
-
-        // Set raw PSK (unquoted hex — wifi-ctrl's set_network_psk quotes the
-        // value, making wpa_supplicant treat it as a passphrase and re-derive)
-        let psk_hex = hex::encode(psk);
-        self.client
-            .send_custom(format!("SET_NETWORK {network_id} psk {psk_hex}"))
-            .await
-            .map_err(|e| WifiError::WpaSupplicantError(format!("Failed to set PSK: {}", e)))?;
-
-        // Select network (enables it and selects it)
-        self.client.select_network(network_id).await.map_err(|e| {
-            WifiError::WpaSupplicantError(format!("Failed to select network: {}", e))
-        })?;
-
-        debug!("Connection initiated");
-        Ok(())
+        self.start_attempt(ssid, psk).await.map(|_| ())
     }
 
     #[instrument(skip_all, fields(interface = %self.interface, ssid))]
@@ -263,82 +409,35 @@ impl WifiBackend for WifiCtrlBackend {
         // Start listening to events BEFORE connecting to avoid race condition
         let mut receiver = self.broadcast_receiver.resubscribe();
 
-        self.connect(ssid, psk).await?;
+        let attempt = self.start_attempt(ssid, psk).await?;
 
         debug!("Waiting for connection event...");
-
-        // Wait for connection
-        let start = std::time::Instant::now();
-
-        loop {
-            if start.elapsed() > CONNECTION_TIMEOUT {
-                return Err(WifiError::ConnectionFailed(
-                    "Connection timeout".to_string(),
-                ));
-            }
-
-            match tokio::time::timeout(BROADCAST_RECV_TIMEOUT, receiver.recv()).await {
-                Ok(Ok(event)) => {
-                    debug!("Received broadcast event: {:?}", event);
-                    match event {
-                        Broadcast::Connected => {
-                            debug!("Connected! Saving configuration and waiting for IP...");
-
-                            // Save configuration now that we know it works
-                            if let Err(e) = self.client.save_config().await {
-                                warn!("Failed to save wpa_supplicant config: {}", e);
-                            } else {
-                                debug!("wpa_supplicant configuration saved successfully");
-                            }
-
-                            // Wait for IP address
-                            // Poll for IP
-                            for _ in 0..IP_POLL_RETRIES {
-                                if let Some(ip) = self.get_ip_address().await {
-                                    return Ok(ConnectionStatus {
-                                        state: ConnectionState::Connected,
-                                        ssid: Some(ssid.to_string()),
-                                        ip_address: Some(ip),
-                                    });
-                                }
-                                tokio::time::sleep(IP_POLL_INTERVAL).await;
-                            }
-                            // If we are here, we connected but got no IP
-                            return Ok(ConnectionStatus {
-                                state: ConnectionState::Connected,
-                                ssid: Some(ssid.to_string()),
-                                ip_address: None,
-                            });
-                        }
-                        Broadcast::WrongPsk => {
-                            return Err(WifiError::ConnectionFailed("Wrong Password".to_string()));
-                        }
-                        Broadcast::NetworkNotFound => {
-                            return Err(WifiError::ConnectionFailed(
-                                "Network not found".to_string(),
-                            ));
-                        }
-                        Broadcast::Disconnected => {
-                            // If we get disconnected while trying to connect, it might be a failure
-                            // But it also might be the initial disconnect before connect.
-                            // We continue waiting unless it's a persistent failure pattern (hard to detect here)
-                        }
-                        _ => {} // Ignore other events
-                    }
-                }
-                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
-                    warn!("Broadcast receiver lagged");
-                }
-                Ok(Err(broadcast::error::RecvError::Closed)) => {
-                    return Err(WifiError::WpaSupplicantError(
-                        "Broadcast channel closed".to_string(),
-                    ));
-                }
-                Err(_) => {
-                    // Timeout on recv, just loop check timeout
-                }
-            }
+        if let Err(e) = self.wait_for_connected(&mut receiver).await {
+            debug!("Connect failed, restoring previous networks");
+            self.send_all_best_effort(&attempt.rollback_commands())
+                .await;
+            return Err(e);
         }
+
+        debug!("Connected! Replacing old entries, saving configuration and waiting for IP...");
+        self.send_all_best_effort(&attempt.commit_commands()).await;
+
+        for _ in 0..IP_POLL_RETRIES {
+            if let Some(ip) = self.get_ip_address().await {
+                return Ok(ConnectionStatus {
+                    state: ConnectionState::Connected,
+                    ssid: Some(ssid.to_string()),
+                    ip_address: Some(ip),
+                });
+            }
+            tokio::time::sleep(IP_POLL_INTERVAL).await;
+        }
+        // If we are here, we connected but got no IP
+        Ok(ConnectionStatus {
+            state: ConnectionState::Connected,
+            ssid: Some(ssid.to_string()),
+            ip_address: None,
+        })
     }
 
     #[instrument(skip_all, fields(interface = %self.interface))]
@@ -355,13 +454,9 @@ impl WifiBackend for WifiCtrlBackend {
 
     #[instrument(skip_all, fields(interface = %self.interface))]
     async fn list_networks(&self) -> WifiResult<Vec<SavedNetwork>> {
-        let output = self
-            .client
-            .send_custom("LIST_NETWORKS".to_string())
-            .await
-            .map_err(|e| WifiError::WpaSupplicantError(format!("LIST_NETWORKS failed: {}", e)))?;
-
-        let networks: Vec<SavedNetwork> = Self::parse_list_networks(&output)
+        let networks: Vec<SavedNetwork> = self
+            .list_saved()
+            .await?
             .into_iter()
             .map(|(_, n)| n)
             .collect();
@@ -371,13 +466,9 @@ impl WifiBackend for WifiCtrlBackend {
 
     #[instrument(skip_all, fields(interface = %self.interface, ssid))]
     async fn remove_network(&self, ssid: &str) -> WifiResult<()> {
-        let output = self
-            .client
-            .send_custom("LIST_NETWORKS".to_string())
-            .await
-            .map_err(|e| WifiError::WpaSupplicantError(format!("LIST_NETWORKS failed: {}", e)))?;
-
-        let ids: Vec<u32> = Self::parse_list_networks(&output)
+        let ids: Vec<u32> = self
+            .list_saved()
+            .await?
             .into_iter()
             .filter(|(_, n)| n.ssid == ssid)
             .map(|(id, _)| id)
@@ -392,17 +483,9 @@ impl WifiBackend for WifiCtrlBackend {
         }
 
         for id in &ids {
-            self.client
-                .send_custom(format!("REMOVE_NETWORK {id}"))
-                .await
-                .map_err(|e| {
-                    WifiError::WpaSupplicantError(format!("REMOVE_NETWORK {id} failed: {}", e))
-                })?;
+            self.send_expect_ok(format!("REMOVE_NETWORK {id}")).await?;
         }
-
-        self.client.save_config().await.map_err(|e| {
-            WifiError::WpaSupplicantError(format!("SAVE_CONFIG after remove failed: {}", e))
-        })?;
+        self.send_expect_ok("SAVE_CONFIG".to_string()).await?;
 
         debug!("Removed {} network entry(s) for SSID '{}'", ids.len(), ssid);
         Ok(())
@@ -666,10 +749,8 @@ mod tests {
 
     #[test]
     fn test_parse_list_networks_duplicate_ssid() {
-        // wpa_supplicant can accumulate multiple entries for the same SSID from
-        // repeated connect attempts (e.g. wrong PSK on the first try).
-        // parse_list_networks must return all of them so remove_network can
-        // clean up every orphan before adding a fresh entry.
+        // wpa_supplicant can hold several entries for the same SSID.
+        // parse_list_networks must return all of them so each can be removed.
         let output = "network id / ssid / bssid / flags\n0\tH5N1\tany\t\n1\tH5N1\tany\t\n2\tH5N1\tany\t[CURRENT]";
         let result = WifiCtrlBackend::parse_list_networks(output);
         assert_eq!(result.len(), 3);
@@ -677,5 +758,50 @@ mod tests {
         // IDs must be preserved so each REMOVE_NETWORK call targets the right entry
         let ids: Vec<u32> = result.iter().map(|(id, _)| *id).collect();
         assert_eq!(ids, [0, 1, 2]);
+    }
+
+    fn saved_list() -> Vec<(u32, SavedNetwork)> {
+        WifiCtrlBackend::parse_list_networks(
+            "network id / ssid / bssid / flags\n0\tHome\tany\t[CURRENT]\n1\tOffice\tany\t\n2\tGuest\tany\t[DISABLED]\n3\tHome\tany\t[DISABLED]",
+        )
+    }
+
+    #[test]
+    fn test_connect_attempt_from_saved_networks() {
+        let attempt = ConnectAttempt::new(&saved_list(), "Home", 4);
+        assert_eq!(
+            attempt,
+            ConnectAttempt {
+                new_id: 4,
+                old_ids: vec![0, 3],
+                enabled_ids: vec![0, 1],
+            }
+        );
+    }
+
+    #[test]
+    fn test_connect_attempt_commit_saves_after_removing_old_entries() {
+        let attempt = ConnectAttempt::new(&saved_list(), "Home", 4);
+        assert_eq!(
+            attempt.commit_commands(),
+            ["REMOVE_NETWORK 0", "REMOVE_NETWORK 3", "SAVE_CONFIG"]
+        );
+    }
+
+    #[test]
+    fn test_connect_attempt_commit_new_ssid_only_saves() {
+        let attempt = ConnectAttempt::new(&saved_list(), "NewNet", 4);
+        assert_eq!(attempt.commit_commands(), ["SAVE_CONFIG"]);
+    }
+
+    #[test]
+    fn test_connect_attempt_rollback_restores_without_saving() {
+        let attempt = ConnectAttempt::new(&saved_list(), "Home", 4);
+        let commands = attempt.rollback_commands();
+        assert_eq!(
+            commands,
+            ["REMOVE_NETWORK 4", "ENABLE_NETWORK 0", "ENABLE_NETWORK 1"]
+        );
+        assert!(!commands.iter().any(|c| c == "SAVE_CONFIG"));
     }
 }

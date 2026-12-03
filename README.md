@@ -33,11 +33,12 @@ The service provides a clean architecture with separation of concerns, comprehen
 
 The service implements an "Atomic Success" strategy for saving WiFi credentials:
 
-1. Credentials are first applied to `wpa_supplicant` in volatile memory.
-2. The service waits for a successful connection event (`CTRL-EVENT-CONNECTED`) and IP address assignment.
-3. Only **after** full success is confirmed, `save_config` is called to persist the network to `/etc/wpa_supplicant/wpa_supplicant.conf`.
+1. Credentials are first applied to `wpa_supplicant` in volatile memory, next to any saved entry for the same SSID.
+2. The service waits for a successful connection event (`CTRL-EVENT-CONNECTED`).
+3. Only **after** this event are the old entries for the SSID removed and `SAVE_CONFIG` called to persist the network to `/etc/wpa_supplicant/wpa_supplicant.conf`. The service then waits for the IP address.
+4. If the connect fails (wrong password, network not found, timeout), the new entry is removed and the networks disabled by the attempt are enabled again. Nothing is saved.
 
-This ensures that only working network configurations are saved to disk, preventing the device from storing invalid credentials (e.g., wrong password) that would cause permanent connection failures on reboot.
+This ensures that only working network configurations are saved to disk, and that a connect with wrong credentials for a saved network keeps the working entry after a reboot.
 
 ### Module Structure
 

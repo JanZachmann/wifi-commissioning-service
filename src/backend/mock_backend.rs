@@ -22,6 +22,7 @@ struct MockState {
     connection_state: ConnectionState,
     ip_address: Option<String>,
     scan_delay: Option<std::time::Duration>,
+    connect_delay: Option<std::time::Duration>,
 }
 
 /// Mock WiFi backend for testing
@@ -45,6 +46,7 @@ impl MockWifiBackend {
                 connection_state: ConnectionState::Idle,
                 ip_address: None,
                 scan_delay: None,
+                connect_delay: None,
             })),
         }
     }
@@ -67,6 +69,11 @@ impl MockWifiBackend {
     /// Configure mock to delay scan completion
     pub async fn set_scan_delay(&self, delay: std::time::Duration) {
         self.inner.lock().await.scan_delay = Some(delay);
+    }
+
+    /// Configure mock to delay the result of `connect_and_wait`
+    pub async fn set_connect_delay(&self, delay: std::time::Duration) {
+        self.inner.lock().await.connect_delay = Some(delay);
     }
 
     /// Configure mock saved networks list
@@ -129,11 +136,24 @@ impl WifiBackend for MockWifiBackend {
         }
     }
 
+    /// Like the real backend, replaces saved entries for `ssid` only on success.
     async fn connect_and_wait(&self, ssid: &str, _psk: &[u8; 32]) -> WifiResult<ConnectionStatus> {
+        let (should_fail, delay) = {
+            let state = self.inner.lock().await;
+            (state.should_fail_connect, state.connect_delay)
+        };
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
         let mut state = self.inner.lock().await;
-        if state.should_fail_connect {
+        if should_fail {
             Err(WifiError::ConnectionFailed("Mock connect failure".into()))
         } else {
+            state.saved_networks.retain(|n| n.ssid != ssid);
+            state.saved_networks.push(SavedNetwork {
+                ssid: ssid.to_string(),
+                flags: "[CURRENT]".to_string(),
+            });
             state.connected_ssid = Some(ssid.to_string());
             state.connection_state = ConnectionState::Connected;
             state.ip_address = Some("192.168.1.100".to_string());

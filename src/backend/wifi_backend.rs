@@ -19,8 +19,8 @@ pub trait WifiBackend: Sync + 'static {
 
     /// Connect to a WiFi network using SSID and pre-shared key
     ///
-    /// This initiates the connection but does not wait for completion.
-    /// Use `connect_and_wait` for blocking until connected.
+    /// This initiates the connection but does not wait for completion and
+    /// saves nothing. Use `connect_and_wait` for blocking until connected.
     ///
     /// # Arguments
     /// * `ssid` - Network SSID (up to 32 bytes UTF-8)
@@ -33,6 +33,10 @@ pub trait WifiBackend: Sync + 'static {
     ///
     /// Uses event-based monitoring to wait for CTRL-EVENT-CONNECTED and
     /// IP address assignment. Returns the connection status with IP address.
+    ///
+    /// Saved entries for the same SSID are replaced and the config is saved
+    /// only after CTRL-EVENT-CONNECTED. On failure, the saved networks stay
+    /// as they were before the call.
     ///
     /// # Arguments
     /// * `ssid` - Network SSID (up to 32 bytes UTF-8)
